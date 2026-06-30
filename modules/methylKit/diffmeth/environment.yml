@@ -1,0 +1,9 @@
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - r-base=4.4
+  - bioconductor-methylkit=1.30.0
+  - r-data.table=1.16.4
+  - r-scales=1.4.0
+  - r-pheatmap

@@ -1,0 +1,9 @@
+channels:
+  - bioconda
+  - conda-forge
+  - defaults
+dependencies:
+  - snpsift=5.4.0c
+  - openjdk>=11
+  - htslib>=1.17
+  - zlib
