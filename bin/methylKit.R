@@ -1,269 +1,420 @@
 #!/usr/bin/env Rscript
 
-# ~~ arguments ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
-arg <- commandArgs(trailingOnly = TRUE)
+#==============================================================================
+# Differential methylation analysis w/ methylKit
+# methylKit compares two groups, hence, the script will take in arguments
+# for which treatments to test. A wrapper script will merge the different
+# doses
+#
+# Quality control, generate PCA, correlation and density plots
+#
+# calculateDiffMeth() is computationally heavy, allocate:
+# > 520GB memory
+# > 10 cpu
+#
+# Container: 
+# > docker://ghcr.io/karlssonlaboratory/methylkit-env:6b7f121
+#
+# Tutorials:
+# > https://bioc.r-universe.dev/methylKit/doc/methylKit.html
+# > https://nbis-workshop-epigenomics.readthedocs.io/en/latest/content/tutorials/methylationSeq/Seq_Tutorial.html
+#==============================================================================
 
-# experimental setup
-# arg1 = generations
-# arg2 = treatment
-# arg3 = genomic_feature: 			islands, promoter, cpg
-gen=arg[1];treatment=arg[2];genomic_feature=arg[3]
 
-# methylKit parameters
-# arg4 = differantial test: 		F, Chisq
-# arg5 = overdispersion: 				none, MN, shrinkMN
-# arg6 = effect: 								wmean, mean, predicted
-# arg7 = multiple test. corr.
-diffmeth_test=arg[4];overdisp=arg[5];eff=arg[6];multiple_test_corr=arg[7]
+# Allows up to 6 arguments, resorts to defaults otherwise
+args <- commandArgs(trailingOnly = TRUE)
 
-cores=4
+if (length(args) == 0) cat(" > No arguments supplied, using defaults...\n")
 
-# ~~ testing ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
+if (length(args) >= 1) {
+  treatment <- as.numeric(strsplit(args[1], ",")[[1]])
+} else {
+  treatment <- 10
+}
 
-#gen="F1";treatment=10;cores=1;diffmeth_test="Chisq";
-#overdisp="MN";eff="mean";multiple_test_corr="BH";genomic_feature="islands"
+cores <- if (length(args) >= 2) as.numeric(args[2]) else 10
+destrand <- if (length(args) >= 3) as.logical(args[3]) else FALSE
+min_per_group <- if (length(args) >= 4) as.integer(args[4]) else 4L
+statistical_test <- if (length(args) >= 5) as.character(args[5]) else "Chisq"
+meth.diff_threshold <- if (length(args) >= 6) as.numeric(args[6]) else 15
 
-cat(paste(
-	"\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n",
-	"Calculating differentially methylated regions w/ methylKit\n",
-	"\n % % % % %  ~  A R G U M E N T S  ~  % % % % %\n",
-	"\n Generation:\t\t", gen,
-	"\n Treatment:\t\t", treatment,
-	"\n Genomic feature:\t", genomic_feature,
-	"\n",
-	"\n Using # cores:\t\t", cores,
-	"\n Diff. meth. test:\t", diffmeth_test,
-	"\n Overdispersion:\t", overdisp,
-	"\n Mean meth. diff:\t", eff,
-	"\n Multiple test. corr.:\t", multiple_test_corr,
-	"\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n"
+cat(sprintf(
+  " > Treatment\t\t: %s\n > num. cores\t\t: %d\n > Destrand?\t\t: %s\n > Min / Group\t\t: %s\n > Statistical test\t: %s\n > meth diff. \t\t: %s\n\n",
+  paste(treatment, collapse = " & "),
+  cores,
+  destrand,
+  min_per_group,
+  statistical_test,
+  meth.diff_threshold
 ))
+
+
+#------------------------------------------------------------------------------
 
 suppressPackageStartupMessages({
   library(methylKit)
+  library(data.table)
+  library(ggplot2)
+  library(patchwork)
+  library(ggrepel)
+  library(pheatmap)
   library(gtools)
-  library(scales)
-  
-  if ( genomic_feature %in% c("islands", "promoter") ) library(genomation)
 })
-
-# ~~ Functions ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
-
-check_outliers <- function(x, diffsize = 3){
-	# takes in a vector
-	# runs scales
-	# removes any scaled abs(value) > 3
-	# reruns again
-	# returns vector w/o outliers
-
-	while ( any( (abs(scale(x))) > diffsize, na.rm = TRUE ) ){
-		#x <- x[abs(scale(x)) < diffsize]
-		row <- which( abs(scale(x)) > diffsize )
-		x[row] <- NA
-	}
-	return(x)
-}
-
-build_methylraw_obj <- function(gen, treatment, genomic_feature) {
-	
-	metadata <- meta[meta$gen %in% gen & meta$treatment %in% c(0, treatment), ]
-	files <- coverage_files[names(coverage_files) %in% metadata$id]
-	
-	cat("\n Reading samples...\n\n")
-
-	obj <- methRead(
-	  location = split(files, seq_along(files)),
-	  sample.id = split(names(files), seq_along(files)),
-	  assembly = "GRCm39",
-
-	  # "amp", "bismark","bismarkCoverage", "bismarkCytosineReport"
-	  pipeline = "bismarkCoverage",
-	  header = FALSE,
-	  treatment = metadata$treatment
-	)
-
-	# Un-annotated chromosomes contains . (dot), remove these
-	# add prefix 'chr' to chromosome column
-	for (i in seq_along(obj)){
-		rows <- grepl("\\.", obj[[i]]$chr)
-		obj[[i]] <- obj[[i]][!rows,]
-
-		obj[[i]]$chr <- paste0("chr", obj[[i]]$chr)
-	}
-
-	cat("\n Filtering and Normalising...\n\n")
-
-	# Filter reads
-	min_coverage <- ifelse(genomic_feature %in% c("islands", "promoter"), 10, 20)
-	obj <- filterByCoverage(
-		obj,
-		lo.count = min_coverage,
-		hi.perc = 99.9 						# the top 99th percentile (PCR duplicates)
-	)
-
-	# Normalisation, scaling factor between samples based on differences
-	# between median of coverage distribution
-	obj <- normalizeCoverage(
-	  obj,
-	  method = "median"
-	)
-
-	return(obj)
-}
-
-diff_meth_analysis <- function(obj, genomic_feature){
-	
-	if (genomic_feature == "islands"){
-		cat("\n\n Converting genomic regions to CpG-islands\n")
-		
-		# overlap meth data with gene feature data
-	  cgi <- readGeneric("cpgislands_GRCm39.bed", keep.all.metadata = TRUE)
-		obj <- regionCounts(obj, regions = cgi)
-
-		methdiff <- 10
-	} else if (genomic_feature == "promoter"){
-		cat("\n\n Converting genomic regions to promoters\n")
-		
-		# overlap meth data with gene feature data
-	  refseq <- readTranscriptFeatures("refseq_UCSC_GRCm39.bed")
-		obj <- regionCounts(obj, regions = refseq$promoters)
-		
-		methdiff <- 10
-	} else {
-		cat("\n\n Using CpG-sites\n")
-
-		methdiff <- 25
-	}
-
-	N <- ceiling(min(table(attributes(obj)$treatment)) / 2)
-
-	cat("\n\n Minimum number of samples per group:", N, "\n\n")
-
-	meth <- methylKit::unite(
-		obj, 
-		min.per.group = as.integer(N),
-		mc.cores = cores
-	)
-	
-	# remove regions with low variation, std < 2
-	mat <- percMethylation(meth)
-	std <- matrixStats::rowSds(mat, na.rm = TRUE)
-	meth <- meth[std > 2]
-
-	cat(paste(
-		"\n",
-		"number regions post filtering:", 
-		round(sum(std > 2) / length(std) * 100, 2), "%",
-		"(", comma(sum(std > 2)), "/", comma(length(std)), ")",
-		"\n"
-	))
-
-	# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
-	# dmr="chr1:4258007"
-	#mat <- percMethylation(meth)
-	#rownames(mat) <- paste0("chr", getData(meth)$chr, ":", getData(meth)$start)
-	#mat2 <- percMethylation(meth)[1:100,]
-	#mat2[] <- apply(mat2, 1, check_outliers)
-	# 1. Get the data frame
-	#mb_df <- getData(methylBase_obj)
-
-	# 2. Set values to NA (example: set all values in sample2 with coverage < 5 to NA)
-	#mb_df$numCs2[mb_df$coverage2 < 5] <- NA
-	#mb_df$numTs2[mb_df$coverage2 < 5] <- NA
-
-	# 3. Reconstruct the object
-	#new_methylBase <- methylKit::methylKitObject(
-	#  mb_df,
-	#  sample.ids = methylBase_obj@sample.ids,
-	#  assembly = methylBase_obj@assembly,
-	#  context = methylBase_obj@context,
-	#  treatment = methylBase_obj@treatment
-	#)
-
-	# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
-
-	#tmp <- pool(meth, sample.ids = c("0", "10"))
-	#q <- percMethylation(tmp)
-	#rownames(q) <- paste0("chr", tmp$chr, ":", tmp$start)
-	
-	#foo <- function(treatment){
-	#	cols <- which(meth@treatment %in% treatment)
-	#	cols <- lapply(cols, \(col) grep(paste0("num[a-zA-Z]+", col,"$"), names(meth), value = TRUE))
-	#	unlist(cols)
-	#}
-	#sum(getData(meth)[1, foo(0)], na.rm=T)
-	#sum(getData(meth)[1, foo(10)], na.rm=T)
-
-	#dat <- calculateDiffMeth(
-  #	tmp,
-  #  overdispersion = overdisp,
-  #  adjust = multiple_test_corr,
-  #  mc.cores = cores
-  #)
-
-
-	cat("\n\n Calculating DMR...\n\n")
-
-	dat <- calculateDiffMeth(
-  	meth,
-    overdispersion = overdisp,
-    adjust = multiple_test_corr,
-    effect = eff,
-    test = diffmeth_test,
-    mc.cores = cores
-  )
-
-  # convert to dataframe
-  data <- getData(dat)
-
-  # add type and cpg_id
-  data$type <- ifelse(data$meth.diff > 0, "hyper", "hypo")
-  data$dmr_id <- paste0(data$chr, ":", data$start)
-  data$feature <- genomic_feature
-  data$gen <- gen
-  data$treatment <- treatment
-
-  cat(
-		"\n # DMRs found:", 
-		comma(sum(data$qvalue < 0.05 & abs(data$meth.diff) > methdiff)),
-		"\n # CpG tested:", 
-		comma(nrow(data)),
-		"\n"
-	)
-
-  return(data)
-}
-
-# ~~ Code ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
-
-# locate all coverage files
-coverage_files <- list.files(
-	path = ".",
-	pattern = "*.cov.gz",
-	recursive = TRUE,
-	full.names = TRUE
-)
-
-# extract sample id
-names(coverage_files) <- sapply(coverage_files, \(path){
-	id <- basename(path)
-	sub("(F[0-9]_[0-9]+).*", "\\1", id)
-})
-
-# order files
-coverage_files <- coverage_files[mixedorder(names(coverage_files))]
 
 meta <- read.csv("metadata.csv")
+meta <- meta[meta$treatment %in% c(0, treatment), ]
 
-obj <- build_methylraw_obj(gen, treatment, genomic_feature)
-meth <- diff_meth_analysis(obj, genomic_feature)
 
-filename <- paste0("diffmeth_", genomic_feature, "_", gen, "_DBP", treatment, ".Rds")
+#---- Import coverage files ---------------------------------------------------
 
-saveRDS(meth, file = filename)
+files <- list.files(
+  path = ".",
+  pattern = "*.cov.gz",
+  full.names = TRUE
+)
 
-cat(paste(
-	"\n~~ methylKit.R complete ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n",
-	filename, " generated",
-	"\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n"
+# use realpath
+files <- normalizePath(files)
+
+names(files) <- sub(".*YD-4288-(\\d+)_.*", "\\1", files)
+files <- files[mixedorder(names(files))]
+
+rows <- match(meta$id, names(files))
+meta$coverage_file <- files[rows]
+
+# methRead requires lists as input for files
+if (destrand) {
+  cat(" > Using destranding reads")
+  meta$destranded_file <- files[rows]
+
+  files <- split(
+    meta$destranded_file,
+    seq_along(meta$destranded_file)
+  )
+} else {
+  files <- split(
+    meta$coverage_file,
+    seq_along(meta$coverage_file)
+  )
+}
+
+sample_id <- split(
+  as.character(meta$id),
+  seq_len(nrow(meta))
+)
+
+cat(sprintf(" > Importing %s coverage files\n", length(files)))
+
+obj <- methRead(
+  location = files,
+  sample.id = sample_id,
+  treatment = meta$treatment,
+  header = FALSE,
+  assembly = "GRCm39",
+  pipeline = "bismarkCoverage"
+)
+
+count <- data.frame(
+  id = sapply(obj, function(x) x@sample.id),
+  import = sapply(obj, nrow)
+)
+
+
+#---- Filtering step ----------------------------------------------------------
+
+cat(" > Filtering...\n")
+
+# Filter out any non CpG-sites
+#cg_pos <- rtracklayer::import("data/CpG_positions_mm39.bed.gz")
+
+# Include both cytosines from CG-motifs from both the strands
+#cpg_ref <- c(
+#  paste0(seqnames(cg_pos), ":", start(cg_pos)),
+#  paste0(seqnames(cg_pos), ":", end(cg_pos))
+#)
+
+#cat(" ~~~ Filtering samples ~~~\n")
+#for (i in seq_along(obj)) {
+#  cat(sprintf(" %s ", obj[[i]]@sample.id))
+#  cpg_id <- paste0(obj[[i]]$chr, ":", obj[[i]]$start)
+#  obj[[i]] <- obj[[i]][cpg_id %in% cpg_ref, ]
+#}
+#cat("\n")
+#count$cpg_filter <- count$import - sapply(obj, nrow)
+
+# Filter reads
+obj <- filterByCoverage(
+  obj,
+  lo.count = 10,     # rm reads < 10
+  hi.perc = 99.99    # rm the top 99th percentile (PCR duplicates)
+)
+
+count$post_cov_filter <- count$import - sapply(obj, nrow)
+
+#lapply(obj, function(x) summary(getData(x)$coverage))
+
+#sanity check
+data.frame(
+  sample = sapply(obj, function(x) x@sample.id),
+  median_cov = sapply(obj, function(x) median(getData(x)$coverage)),
+  max_cov = sapply(obj, function(x) max(getData(x)$coverage)),
+  treatment = obj@treatment
+)
+
+
+# Normalisation, scaling factor between samples based on differences
+# between median of coverage distribution
+cat(" > Normalizing...\n")
+obj <- normalizeCoverage(
+  obj,
+  method = "median"
+)
+
+
+#---- Merge all samples into one object ---------------------------------------
+
+# testing
+#for (i in 1:6) {
+#  m <- unite(obj, min.per.group = i, mc.cores = cores)
+#  cat(" > min.per.group =", i, "=>", scales::comma(nrow(m)), "CpG sites\n")
+#}
+
+cat(" > min.per.group =", min_per_group, "\n")
+meth <- unite(obj, min.per.group = min_per_group, mc.cores = cores)
+
+#saveRDS(meth, file = paste0("meth_DBP", treatment, ".Rds"))
+
+cat(" > CpG-sites after uniting:", scales::comma(nrow(meth)), "\n")
+# remove CpG-sites with low variation, std < 2
+cat(" > Removing CpG-sites with low variation, std < 2\n")
+mat <- percMethylation(meth)
+std <- matrixStats::rowSds(mat, na.rm = TRUE)
+
+#for (cutoff in c(1, 2, 3, 5)) {
+#  n <- sum(std >= cutoff)
+#  cat(sprintf(
+#    " > SD >= %d → %s sites (%.1f%%)\n",
+#    cutoff, scales::comma(n), 100 * n / length(std)
+#  ))
+#}
+
+keep <- std >= 2
+cat(sprintf(
+  " > Keeping %s of %s sites (%.1f%%)\n > Removing %s\n",
+  scales::comma(sum(keep)),
+  scales::comma(length(keep)),
+  100 * sum(keep) / length(keep),
+  scales::comma(sum(!keep))
 ))
+
+meth <- meth[keep, ]
+
+#count$post_low_var <- count$import - sapply(obj, n)
+
+#==== Quality control =========================================================
+
+# PCA: samples should cluster by treatment group, not by batch. If such, apply
+# batch correction
+
+# Correlation heatmap: within-group correlations should be higher than 
+# between-group. An outlier sample with low correlation to everything might
+# need removal
+
+# Density plot: all samples should have similar bimodal distributions
+# (peaks near 0% and 100%). A sample with a very different shape suggests a
+# technical problem
+
+
+#---- PCA ---------------------------------------------------------------------
+
+mat <- percMethylation(meth)
+
+# Remove sites containing NAs, prcomp cannot handle NAs
+mat_clean <- mat[complete.cases(mat), ]
+
+# PCA on transposed matrix (samples as rows)
+pca <- prcomp(t(mat_clean), center = TRUE, scale. = TRUE)
+
+# Variance explained
+var_pct <- round(100 * pca$sdev^2 / sum(pca$sdev^2), 1)
+
+# Build plot data
+data <- data.frame(
+  PC1 = pca$x[, 1],
+  PC2 = pca$x[, 2],
+  sample = colnames(mat),
+  treatment = as.factor(meth@treatment),
+  batch = as.factor(meta$batch[match(colnames(mat), meta$id)])
+)
+
+pca_plot_treatment <- ggplot(data, aes(x = PC1, y = PC2, fill = treatment, label = sample)) +
+  geom_label_repel(box.padding = 1) +
+  geom_point(shape = 21, size = 4) +
+  labs(
+    title = "DBP treatment effect",
+    x = sprintf("PC1 (%.1f%%)", var_pct[1]),
+    y = sprintf("PC2 (%.1f%%)", var_pct[2])
+  ) +
+  theme_bw(18)
+
+pca_plot_batch <- ggplot(data, aes(x = PC1, y = PC2, fill = batch, label = sample)) +
+geom_label_repel(box.padding = 1) +
+  geom_point(shape = 21, size = 4) +
+  labs(
+    title = "Batch effect",
+    x = sprintf("PC1 (%.1f%%)", var_pct[1]),
+    y = sprintf("PC2 (%.1f%%)", var_pct[2])
+  ) +
+  theme_bw(18)
+
+pca_plot <- pca_plot_treatment / pca_plot_batch +
+  plot_layout(axes = "collect") +
+  plot_annotation(
+    title = "PCA",
+    theme = theme(plot.title = element_text(size = 30, hjust = 0.5))
+  )
+
+
+#---- Correlation plot --------------------------------------------------------
+cor_mat <- cor(mat_clean, use = "pairwise.complete.obs")
+
+annotation_col <- data.frame(
+  treatment = as.factor(meth@treatment),
+  row.names = colnames(mat_clean)
+)
+
+annotation_row <- data.frame(
+  batch = as.factor(meta$batch[match(colnames(mat_clean), meta$id)]),
+  row.names = colnames(mat_clean)
+)
+
+correlation_plot <- pheatmap(
+  cor_mat,
+  annotation_col = annotation_col,
+  annotation_row = annotation_row,
+  main = "Sample correlation",
+  fontsize = 16,
+  display_numbers = TRUE,
+  number_format = "%.2f",
+
+  # create a glob
+  silent = TRUE
+)
+
+
+#---- Density plot ------------------------------------------------------------
+mat_long <- data.table(
+  methylation = as.vector(mat_clean),
+  sample = rep(colnames(mat_clean), each = nrow(mat_clean))
+)
+
+meta$id <- as.character(meta$id)
+mat_long <- merge(
+  mat_long,
+  meta[, c("id", "treatment")],
+  by.x = "sample",
+  by.y = "id"
+)
+
+# Subsample to 1M points
+mat_long_sub <- mat_long[sample(.N, 1e6)]
+
+treatments <- sort(unique(mat_long_sub$treatment))
+plots <- lapply(treatments, function(trt) {
+  ggplot(mat_long_sub[treatment == trt], aes(x = methylation, colour = sample)) +
+    geom_density(lwd = 0.5, key_glyph = "path") +
+    labs(
+      title = paste0("Treatment: DBP", trt),
+      x = "Methylation (%)",
+      y = "Density"
+    ) +
+    theme_bw(16) +
+    guides(colour = guide_legend(override.aes = list(linewidth = 3))) +
+    theme(legend.position = "bottom")
+})
+
+density_plot <- wrap_plots(plots, ncol = 1) +
+  plot_layout(axis = "collect") +
+  plot_annotation(
+    title = "Density plot",
+    theme = theme(plot.title = element_text(size = 30, hjust = 0.5))
+  )
+
+
+#---- Save QC plots ----------------------------------------------------------
+
+filename <- paste0("QC_plots_DBP", treatment, ".pdf")
+
+pdf(filename, width = 10, height = 8)
+print(pca_plot)
+print(density_plot)
+grid::grid.newpage()
+grid::grid.draw(correlation_plot$gtable)
+dev.off()
+
+
+#---- Calculate diff meth -----------------------------------------------------
+
+# Include batch effect
+covariates <- data.frame(batch = factor(meta$batch))
+
+diffmeth <- calculateDiffMeth(
+  meth,
+  covariates = covariates,
+  overdispersion = "MN",
+  test = statistical_test,
+  mc.cores = cores
+)
+
+# testing
+#filename <- paste0("diffmeth_DBP", treatment, ".Rds")
+#saveRDS(diffmeth, file = filename)
+
+
+#---- Build meth table --------------------------------------------------------
+
+# convert to dataframe
+data <- getData(diffmeth)
+data$type <- ifelse(data$meth.diff > 0, "hyper", "hypo")
+data$chr <- paste0("chr", data$chr)
+data$dmr_id <- paste0(data$chr, ":", data$start)
+data$context <- "CpG"
+data$treatment <- paste0("DBP", treatment)
+
+# subset, include only significant DMRs
+out <- data[data$qvalue < 0.05 & abs(data$meth.diff) > meth.diff_threshold, ]
+
+filename <- paste0("diffmeth_DBP", treatment, ".csv.gz")
+fwrite(out, filename)
+
+
+#---- log file ----------------------------------------------------------------
+
+filename <- paste0("diffmeth_stats_DBP", treatment, ".log")
+
+sink(filename)
+
+cat("==========================================\n")
+cat(" Differential Methylation Summary\n")
+cat("==========================================\n")
+cat(" > Destrand        :", as.character(destrand), "\n")
+cat(" > Treatment       :", treatment, "\n")
+cat(" > Threshold       : abs(meth.diff) >", meth.diff_threshold, "\n")
+cat(" > Total CpG sites :", scales::comma(nrow(data)), "\n")
+cat("------------------------------------------\n")
+cat("                         q<0.05     q<0.01\n")
+cat(" All               :",
+    sprintf("%10d %10d",
+            sum(data$qvalue <= 0.05),
+            sum(data$qvalue <= 0.01)), "\n")
+cat(" |meth.diff| > 5%  :", 
+    sprintf("%10d %10d", 
+            sum(data$qvalue <= 0.05 & abs(data$meth.diff) > 5),
+            sum(data$qvalue <= 0.01 & abs(data$meth.diff) > 5)), "\n")
+cat(" |meth.diff| > 15% :",
+    sprintf("%10d %10d", 
+            sum(data$qvalue <= 0.05 & abs(data$meth.diff) > 15),
+            sum(data$qvalue <= 0.01 & abs(data$meth.diff) > 15)), "\n")
+cat("==========================================\n")
+
+sink()
